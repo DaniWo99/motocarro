@@ -52,7 +52,7 @@ import {
   syncWithCloud
 } from './sync.js';
 
-import { computeFinancialOverview, buildUnifiedHistory, calcEarlyPaymentSavings } from './finance.js';
+import { computeFinancialOverview, buildUnifiedHistory } from './finance.js';
 import { calcPMT, LOAN_SIMULATION_PARAMS } from './loan-data.js';
 import { drawBarChart, drawComparisonChart } from './charts.js';
 
@@ -1169,53 +1169,34 @@ function openInstallmentPaymentModal(installmentNumber) {
   const updateBreakdown = () => {
     const selectedNum = Number($('lp-inst').value);
     const target = loan.installments.find((i) => i.number === selectedNum);
-    const payDate = $('lp-date').value;
     const paid = Number($('lp-amount').value) || 0;
+    const needed = target.remainingAmount;
     const box = $('lp-breakdown-box');
     const excessGroup = $('lp-excess-group');
 
-    const early = calcEarlyPaymentSavings(
-      target.balance,
-      target.days || 30,
-      target.interest,
-      target.insurance,
-      target.dueDate,
-      payDate
-    );
-    const effectiveNeeded = Math.max(0, Number((target.remainingAmount - early.earlySavings).toFixed(2)));
-    const earlyNote = early.isEarly
-      ? `<br/>Pago anticipado (<strong>${early.daysEarly} días antes</strong> del vencimiento): ahorras <strong>${formatCOP(early.earlySavings)}</strong> en intereses y seguro que van directo a capital.`
-      : '';
-
-    if (paid > effectiveNeeded + 1) {
-      const totalExtraCap = Number((paid - effectiveNeeded).toFixed(2));
+    if (paid > needed + 1) {
+      const excess = Number((paid - needed).toFixed(2));
       const remPeriods = Math.max(1, 36 - selectedNum);
       const nextRow = loan.installments.find((i) => i.number === selectedNum + 1);
       const excessApp = $('lp-excess-app') ? $('lp-excess-app').value : 'extra_capital';
       let extraPreview = '';
       if (excessApp === 'extra_capital' && nextRow) {
-        const deltaCI = calcPMT(LOAN_SIMULATION_PARAMS.monthlyInterestRate, remPeriods, totalExtraCap);
-        const deltaIns = totalExtraCap * LOAN_SIMULATION_PARAMS.dailyInsuranceRate * (nextRow.days || 30);
+        const deltaCI = calcPMT(LOAN_SIMULATION_PARAMS.monthlyInterestRate, remPeriods, excess);
+        const deltaIns = excess * LOAN_SIMULATION_PARAMS.dailyInsuranceRate * (nextRow.days || 30);
         const newNextEst = Math.max(0, nextRow.installment - deltaCI - deltaIns);
-        extraPreview = `<br/>Al reducir cuotas (35 restantes): <strong>Cuota #${nextRow.number} baja a ≈ ${formatCOP(newNextEst)}</strong> (-${formatCOP(deltaCI + deltaIns)}/mes).`;
-        if (early.isEarly && selectedNum === 1) {
-          const totalCapIfEarly = Math.max(0, paid - early.actualInterest - early.actualInsurance - (target.fee || 0));
-          const bal36 = Math.max(0, target.balance - totalCapIfEarly);
-          const est36 = calcPMT(LOAN_SIMULATION_PARAMS.monthlyInterestRate, 36, bal36) + bal36 * LOAN_SIMULATION_PARAMS.monthlyInsuranceRate;
-          extraPreview += `<br/><span class="text-muted">Referencia Rappi si mantiene 36 cuotas completas: <strong>≈ ${formatCOP(est36)}</strong>/mes.</span>`;
-        }
+        extraPreview = `<br/>Al reducir valor de cuotas: <strong>Cuota #${nextRow.number} bajaría de ${formatCOP(nextRow.installment)} a ≈ ${formatCOP(newNextEst)}</strong> (-${formatCOP(deltaCI + deltaIns)}/mes).`;
       }
       box.className = 'banner banner-amber mb-12 text-xs';
-      box.innerHTML = `<span>Cuota efectiva a esa fecha: <strong>${formatCOP(effectiveNeeded)}</strong> · Abono extra a capital: <strong>${formatCOP(totalExtraCap)}</strong>.${earlyNote}${extraPreview}</span>`;
+      box.innerHTML = `<span>Aplicado a cuota #${selectedNum}: <strong>${formatCOP(needed)}</strong> · Excedente a capital: <strong>${formatCOP(excess)}</strong>.${extraPreview}</span>`;
       excessGroup.classList.remove('hidden');
-    } else if (paid < effectiveNeeded - 1 && paid > 0) {
-      const stillMissing = Number((effectiveNeeded - paid).toFixed(2));
+    } else if (paid < needed - 1 && paid > 0) {
+      const stillMissing = Number((needed - paid).toFixed(2));
       box.className = 'banner mb-12 text-xs';
-      box.innerHTML = `<span>Pago parcial: quedarán faltando <strong>${formatCOP(stillMissing)}</strong> para completar la cuota #${selectedNum}.${earlyNote}</span>`;
+      box.innerHTML = `<span>Pago parcial: quedarán faltando <strong>${formatCOP(stillMissing)}</strong> para completar la cuota #${selectedNum}.</span>`;
       excessGroup.classList.add('hidden');
     } else {
       box.className = 'banner banner-green mb-12 text-xs';
-      box.innerHTML = `<span>Pago exacto: la cuota #${selectedNum} quedará marcada como <strong>Pagada</strong>.${earlyNote}</span>`;
+      box.innerHTML = `<span>Pago exacto: la cuota #${selectedNum} quedará marcada como <strong>Pagada</strong>.</span>`;
       excessGroup.classList.add('hidden');
     }
   };
@@ -1226,7 +1207,6 @@ function openInstallmentPaymentModal(installmentNumber) {
     $('lp-amount').value = Math.round(target.remainingAmount);
     updateBreakdown();
   });
-  $('lp-date').addEventListener('change', updateBreakdown);
   $('lp-amount').addEventListener('input', updateBreakdown);
   $('lp-excess-app').addEventListener('change', updateBreakdown);
   updateBreakdown();
@@ -1244,15 +1224,7 @@ function openInstallmentPaymentModal(installmentNumber) {
       return;
     }
 
-    const early = calcEarlyPaymentSavings(
-      target.balance,
-      target.days || 30,
-      target.interest,
-      target.insurance,
-      target.dueDate,
-      date
-    );
-    const needed = Math.max(0, Number((target.remainingAmount - early.earlySavings).toFixed(2)));
+    const needed = target.remainingAmount;
     const applied = Math.min(paid, needed);
     const excess = Math.max(0, Number((paid - needed).toFixed(2)));
     const excessApp = excess > 1 ? $('lp-excess-app').value : 'none';
