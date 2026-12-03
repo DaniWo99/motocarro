@@ -35,6 +35,7 @@ import {
   enqueueSync,
   getSyncQueue,
   getConflicts,
+  deduplicateLocalIncomes,
   exportFullBackup,
   restoreFromBackup
 } from './db.js';
@@ -143,6 +144,7 @@ async function enterApp() {
 }
 
 async function loadLocalState() {
+  await deduplicateLocalIncomes();
   const [incomes, expenses, loanPayments, savedSettings] = await Promise.all([
     getAll('incomes'),
     getAll('expenses'),

@@ -302,7 +302,16 @@ export function computeFinancialOverview(incomes = [], expenses = [], loanPaymen
   const currentMonthPrefix = `${now.year}-${String(now.month).padStart(2, '0')}`;
   const currentYearPrefix = `${now.year}-`;
 
-  const activeIncomes = incomes.filter((r) => !r.deleted);
+  // Garantizar máximo 1 registro por fecha (conservando la última modificación)
+  const incomeByDateMap = new Map();
+  for (const r of incomes) {
+    if (!r || !r.date) continue;
+    const prev = incomeByDateMap.get(r.date);
+    if (!prev || new Date(r.updated_at || r.created_at || 0).getTime() >= new Date(prev.updated_at || prev.created_at || 0).getTime()) {
+      incomeByDateMap.set(r.date, r);
+    }
+  }
+  const activeIncomes = Array.from(incomeByDateMap.values()).filter((r) => !r.deleted);
   const activeExpenses = expenses.filter((r) => !r.deleted);
   const activeLoanPayments = loanPayments.filter((r) => !r.deleted);
 

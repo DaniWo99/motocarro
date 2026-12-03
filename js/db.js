@@ -210,3 +210,35 @@ export async function restoreFromBackup(payload) {
 
   return count;
 }
+
+/**
+ * Elimina registros duplicados por fecha en IndexedDB (conserva solo la versión
+ * más reciente por fecha). Garantiza que Dashboard y Calendario coincidan siempre.
+ */
+export async function deduplicateLocalIncomes() {
+  const all = await getAll('incomes');
+  const bestByDate = new Map();
+  const toDelete = [];
+
+  for (const r of all) {
+    if (!r || !r.date) continue;
+    const prev = bestByDate.get(r.date);
+    if (!prev) {
+      bestByDate.set(r.date, r);
+      continue;
+    }
+    const prevTime = new Date(prev.updated_at || prev.created_at || 0).getTime();
+    const curTime = new Date(r.updated_at || r.created_at || 0).getTime();
+    if (curTime > prevTime) {
+      toDelete.push(prev.id);
+      bestByDate.set(r.date, r);
+    } else {
+      toDelete.push(r.id);
+    }
+  }
+
+  for (const id of toDelete) {
+    await deleteOne('incomes', id);
+  }
+  return toDelete.length;
+}

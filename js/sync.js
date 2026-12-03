@@ -8,6 +8,8 @@ import {
   getAll,
   getOne,
   putOne,
+  deleteOne,
+  deduplicateLocalIncomes,
   getMeta,
   setMeta,
   getSyncQueue,
@@ -288,9 +290,9 @@ export async function syncWithCloud() {
       } else {
         const remoteTime = new Date(normalized.updated_at || 0).getTime();
         const localTime = new Date(local.updated_at || 0).getTime();
+        const idChanged = local.id !== normalized.id;
 
-        if (remoteTime > localTime) {
-          // Detectar si el valor financiero difería
+        if (remoteTime > localTime || (table === 'incomes' && idChanged && remoteTime >= localTime)) {
           if (hasMeaningfulDiff(table, local, normalized)) {
             await logConflict({
               table,
@@ -301,12 +303,19 @@ export async function syncWithCloud() {
             });
             conflictsFound++;
           }
+          // Si cambió el ID para la misma fecha en incomes, borrar el ID viejo huérfano para evitar duplicados
+          if (idChanged) {
+            await deleteOne(table, local.id);
+          }
           await putOne(table, normalized);
           pulled++;
         }
       }
     }
   }
+
+  // Limpiar cualquier duplicado residual por fecha en IndexedDB
+  await deduplicateLocalIncomes();
 
   // Descargar ajustes del usuario
   const setRes = await fetch(`${cfg.url}/rest/v1/user_settings?select=*&limit=1`, {
