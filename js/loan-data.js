@@ -14,13 +14,31 @@ export const LOAN_INITIAL_CAPITAL = 8000000.00;
 export const LOAN_TOTAL_INSTALLMENTS = 36;
 export const LOAN_DEFAULT_FIRST_DUE_DATE = '2026-12-21';
 
-// Parámetros inferidos del calendario oficial para simulaciones de abono a capital
-// (usados únicamente como estimación claramente identificada en la UI).
+// Parámetros exactos del calendario oficial de RappiPréstamo (verificados al centavo):
+// - Tasa mensual vencida (30 días): 1,666291% MV (~21,93% EA)
+// - Tasa diaria compuesta: (1 + r_m)^(1/30) - 1
+// - Seguro de vida deudor: 0,23% cada 30 días (0,0023 / 30 diario sobre saldo)
+// - Cuota fija original (Capital + Interés): $297.290,29
 export const LOAN_SIMULATION_PARAMS = {
-  fixedPrincipalPlusInterest: 297290.29, // Capital + Interés constante en cuotas 1..35
-  estimatedMonthlyInterestRate: 0.01775, // ~1.775% mensual vencido aproximado
-  estimatedMonthlyInsuranceRate: 0.00245 // ~0.245% mensual sobre saldo aproximado
+  fixedPrincipalPlusInterest: 297290.29,
+  monthlyInterestRate: 0.0166629067,
+  dailyInterestRate: Math.pow(1 + 0.0166629067, 1 / 30) - 1,
+  monthlyInsuranceRate: 0.0023,
+  dailyInsuranceRate: 0.0023 / 30,
+  // Alias de compatibilidad
+  estimatedMonthlyInterestRate: 0.0166629067,
+  estimatedMonthlyInsuranceRate: 0.0023
 };
+
+/**
+ * Fórmula francesa (PMT): calcula la cuota fija (Capital + Interés) para un capital
+ * y número de cuotas restantes a la tasa mensual de Rappi.
+ */
+export function calcPMT(rate, periods, principal) {
+  if (periods <= 0 || principal <= 0) return 0;
+  if (rate <= 0) return principal / periods;
+  return (principal * rate) / (1 - Math.pow(1 + rate, -periods));
+}
 
 export const RAPPI_ORIGINAL_SCHEDULE = [
   { number: 1,  installment: 363050.95, balance: 8000000.00, capital: 110045.85, interest: 187244.44, insurance: 25760.00, fee: 40000.66 },

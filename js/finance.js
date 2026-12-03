@@ -10,7 +10,8 @@ import {
   LOAN_INITIAL_CAPITAL,
   LOAN_SIMULATION_PARAMS,
   RAPPI_ORIGINAL_SCHEDULE,
-  getInstallmentDueDate
+  getInstallmentDueDate,
+  calcPMT
 } from './loan-data.js';
 import {
   DEFAULT_SETTINGS,
@@ -31,19 +32,41 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
   const firstDueDate = settings.firstDueDate || '2026-12-21';
   const today = todayStr || getBogotaNow().dateStr;
 
-  // Agrupar pagos aplicados a cada cuota (1..36)
+  const rM = LOAN_SIMULATION_PARAMS.monthlyInterestRate;
+  const rD = LOAN_SIMULATION_PARAMS.dailyInterestRate;
+  const insD = LOAN_SIMULATION_PARAMS.dailyInsuranceRate;
+
+  // Mapear pagos por cuota (1..36) y abonos extraordinarios independientes
   const paymentsByInst = new Map();
+  const extraAfterInst = new Map(); // 0 = antes de cuota 1, 1..35 = después de cuota k
   let totalExtraCapital = 0;
   let totalPaidToRappi = 0;
   let totalContractualPayments = 0;
   let totalOtherCharges = 0;
+
+  const addExtra = (afterN, amt) => {
+    if (amt <= 0) return;
+    extraAfterInst.set(afterN, (extraAfterInst.get(afterN) || 0) + amt);
+  };
+
+  // Precalcular fechas de vencimiento para ubicar abonos independientes cronológicamente
+  const dueDates = RAPPI_ORIGINAL_SCHEDULE.map((r) => getInstallmentDueDate(r.number, firstDueDate));
 
   for (const p of activePayments) {
     const paid = Number(p.amount_paid || 0);
     totalPaidToRappi += paid;
 
     if (p.payment_type === 'extra_capital') {
-      totalExtraCapital += Number(p.extra_capital_amount || paid);
+      const capAmt = Number(p.extra_capital_amount || paid);
+      totalExtraCapital += capAmt;
+      // Ubicar en qué punto del calendario ocurrió el abono independiente
+      let afterN = 0;
+      for (let i = 0; i < dueDates.length; i++) {
+        if ((p.payment_date || '') >= dueDates[i]) {
+          afterN = i + 1;
+        }
+      }
+      addExtra(Math.min(afterN, 35), capAmt);
     } else if (p.installment_number) {
       const n = Number(p.installment_number);
       const applied = Number(p.applied_to_installment || Math.min(paid, Number(p.contractual_amount || paid)));
@@ -54,9 +77,10 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
       const excess = Number(p.excess_amount || 0);
       if (excess > 0) {
         if (p.excess_application === 'extra_capital') {
-          totalExtraCapital += Number(p.extra_capital_amount || excess);
+          const capAmt = Number(p.extra_capital_amount || excess);
+          totalExtraCapital += capAmt;
+          addExtra(n, capAmt);
         } else if (p.excess_application === 'next_installment' && n < 36) {
-          // Aplicar excedente como abono parcial a la cuota siguiente
           const nextNum = n + 1;
           if (!paymentsByInst.has(nextNum)) paymentsByInst.set(nextNum, []);
           paymentsByInst.get(nextNum).push({
@@ -72,22 +96,73 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
     }
   }
 
+  // Recálculo secuencial exacto (modo Rappi: reducir valor de cuotas manteniendo las 36 cuotas)
+  let runningBalance = LOAN_INITIAL_CAPITAL;
+  let currentFixedCI = LOAN_SIMULATION_PARAMS.fixedPrincipalPlusInterest;
+  const hasExtraCapital = totalExtraCapital > 0;
+
+  // Aplicar abonos extraordinarios previos a la cuota 1 (si existen)
+  const extraBefore1 = extraAfterInst.get(0) || 0;
+  if (extraBefore1 > 0) {
+    const appliedExtra = Math.min(runningBalance, extraBefore1);
+    runningBalance = Number(Math.max(0, runningBalance - appliedExtra).toFixed(2));
+    currentFixedCI = Math.max(0, currentFixedCI - calcPMT(rM, 36, appliedExtra));
+  }
+
   let paidInstallmentsCount = 0;
   let partialInstallmentsCount = 0;
   let overdueInstallmentsCount = 0;
   let amortizedCapitalFromInstallments = 0;
-  let financialCostPaid = totalOtherCharges; // Intereses + Seguro + Comisión pagados
+  let financialCostPaid = totalOtherCharges;
 
-  const installments = RAPPI_ORIGINAL_SCHEDULE.map((row) => {
-    const dueDate = getInstallmentDueDate(row.number, firstDueDate);
-    const list = paymentsByInst.get(row.number) || [];
+  let originalTotalLoan = 0;
+  let updatedTotalLoan = 0;
+  let originalRemainingTotal = 0;
+  let updatedRemainingTotal = 0;
+  let originalRemainingInterest = 0;
+  let updatedRemainingInterest = 0;
+  let originalRemainingInsurance = 0;
+  let updatedRemainingInsurance = 0;
+
+  const installments = RAPPI_ORIGINAL_SCHEDULE.map((orig, idx) => {
+    const dueDate = dueDates[idx];
+    const days = Math.max(1, Math.round((orig.insurance / orig.balance) / insD));
+    originalTotalLoan += orig.installment;
+
+    let balance = orig.balance;
+    let interest = orig.interest;
+    let insurance = orig.insurance;
+    let capital = orig.capital;
+    let installment = orig.installment;
+    const fee = orig.fee;
+
+    // Si ya hubo algún abono a capital acumulado hasta aquí, recalcular con la fórmula exacta de Rappi
+    if (Math.abs(runningBalance - orig.balance) > 0.05) {
+      balance = Number(runningBalance.toFixed(2));
+      if (balance <= 0.01) {
+        interest = 0;
+        insurance = 0;
+        capital = 0;
+        installment = 0;
+      } else {
+        interest = Number((balance * (Math.pow(1 + rD, days) - 1)).toFixed(2));
+        insurance = Number((balance * (insD * days)).toFixed(2));
+        capital = orig.number === 36
+          ? balance
+          : Number(Math.min(balance, Math.max(0, currentFixedCI - interest)).toFixed(2));
+        installment = Number((capital + interest + insurance + fee).toFixed(2));
+      }
+    }
+
+    updatedTotalLoan += installment;
+
+    const list = paymentsByInst.get(orig.number) || [];
     const paidForThis = list.reduce((acc, p) => acc + Number(p.applied_to_installment || 0), 0);
-    const remaining = Math.max(0, Number((row.installment - paidForThis).toFixed(2)));
-    const ratio = Math.min(1, row.installment > 0 ? paidForThis / row.installment : 0);
+    const remaining = Math.max(0, Number((installment - paidForThis).toFixed(2)));
+    const ratio = installment > 0 ? Math.min(1, paidForThis / installment) : 1;
 
-    // Capital y costo financiero proporcionales al avance pagado de la cuota
-    amortizedCapitalFromInstallments += row.capital * ratio;
-    financialCostPaid += (row.interest + row.insurance + row.fee) * ratio;
+    amortizedCapitalFromInstallments += capital * ratio;
+    financialCostPaid += (interest + insurance + fee) * ratio;
 
     let status = 'pending';
     if (remaining <= 1) {
@@ -102,13 +177,46 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
       overdueInstallmentsCount++;
     }
 
+    if (status !== 'paid') {
+      const origRem = Math.max(0, Number((orig.installment - paidForThis).toFixed(2)));
+      originalRemainingTotal += origRem;
+      updatedRemainingTotal += remaining;
+      originalRemainingInterest += orig.interest * (1 - ratio);
+      updatedRemainingInterest += interest * (1 - ratio);
+      originalRemainingInsurance += orig.insurance * (1 - ratio);
+      updatedRemainingInsurance += insurance * (1 - ratio);
+    }
+
+    // Avanzar saldo tras la amortización de esta cuota
+    runningBalance = Number(Math.max(0, balance - capital).toFixed(2));
+
+    // Aplicar abono extraordinario a capital registrado al pagar esta cuota (reduce TODAS las cuotas futuras)
+    const extraHere = extraAfterInst.get(orig.number) || 0;
+    if (extraHere > 0 && orig.number < 36 && runningBalance > 0) {
+      const appliedExtra = Math.min(runningBalance, extraHere);
+      runningBalance = Number(Math.max(0, runningBalance - appliedExtra).toFixed(2));
+      const remainingPeriods = 36 - orig.number;
+      currentFixedCI = Math.max(0, currentFixedCI - calcPMT(rM, remainingPeriods, appliedExtra));
+    }
+
     const latestPayment = list
       .filter((p) => !p._fromExcessOf)
       .sort((a, b) => (b.payment_date || '').localeCompare(a.payment_date || ''))[0];
 
     return {
-      ...row,
+      number: orig.number,
       dueDate,
+      days,
+      balance,
+      capital,
+      interest,
+      insurance,
+      fee,
+      installment,
+      originalInstallment: orig.installment,
+      originalBalance: orig.balance,
+      originalInterest: orig.interest,
+      originalInsurance: orig.insurance,
       status,
       paidAmount: Number(paidForThis.toFixed(2)),
       remainingAmount: remaining,
@@ -124,28 +232,49 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
 
   const nextInstallment = installments.find((i) => i.status !== 'paid') || null;
   const originalEndDate = installments[installments.length - 1].dueDate;
-
-  // Simulación estimada cuando existen abonos extraordinarios a capital
-  const simulation = simulateUpdatedSchedule(installments, pendingCapital, totalExtraCapital, firstDueDate);
-
-  const originalTotalLoan = Number(
-    RAPPI_ORIGINAL_SCHEDULE.reduce((s, r) => s + r.installment, 0).toFixed(2)
-  );
   const originalFinancialCost = Number((originalTotalLoan - LOAN_INITIAL_CAPITAL).toFixed(2));
-  const pendingTotalOriginal = Number(
-    installments.reduce((s, i) => s + i.remainingAmount, 0).toFixed(2)
-  );
-  const pendingTotalDebt = simulation.hasExtraCapital
-    ? simulation.simulatedRemainingTotal
-    : pendingTotalOriginal;
+  const pendingTotalDebt = Number(updatedRemainingTotal.toFixed(2));
   const pendingFinancialCost = Math.max(0, Number((pendingTotalDebt - pendingCapital).toFixed(2)));
+
+  const estimatedInterestSaved = Math.max(0, Number((originalRemainingInterest - updatedRemainingInterest).toFixed(2)));
+  const estimatedTotalSaved = Math.max(
+    0,
+    Number(((originalRemainingInterest + originalRemainingInsurance) - (updatedRemainingInterest + updatedRemainingInsurance)).toFixed(2))
+  );
+  const monthlySavingsNext = nextInstallment
+    ? Math.max(0, Number((nextInstallment.originalInstallment - nextInstallment.installment).toFixed(2)))
+    : 0;
+
+  const simulation = {
+    mode: 'lower_payments',
+    hasExtraCapital,
+    isSimulated: hasExtraCapital,
+    rows: installments
+      .filter((i) => i.status !== 'paid')
+      .map((u) => ({
+        number: u.number,
+        dueDate: u.dueDate,
+        balance: u.balance,
+        capital: u.capital,
+        interest: u.interest,
+        insurance: u.insurance,
+        installment: u.installment
+      })),
+    estimatedEndDate: pendingCapital <= 0.01 ? 'Pagado' : originalEndDate,
+    monthsSaved: 0,
+    monthlySavingsNext,
+    estimatedInterestSaved,
+    estimatedTotalSaved,
+    originalRemainingTotal: Number(originalRemainingTotal.toFixed(2)),
+    simulatedRemainingTotal: Number(updatedRemainingTotal.toFixed(2))
+  };
 
   return {
     initialCapital: LOAN_INITIAL_CAPITAL,
-    originalTotalLoan,
+    originalTotalLoan: Number(originalTotalLoan.toFixed(2)),
     originalFinancialCost,
     pendingCapital,
-    pendingTotalOriginal,
+    pendingTotalOriginal: Number(originalRemainingTotal.toFixed(2)),
     pendingTotalDebt,
     pendingFinancialCost,
     amortizedCapital: Number((amortizedCapitalFromInstallments + totalExtraCapital).toFixed(2)),
@@ -161,99 +290,6 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
     originalEndDate,
     installments,
     simulation
-  };
-}
-
-/**
- * Simulación estimada del calendario actualizado tras abonos extraordinarios a capital.
- * Mantiene la cuota fija capital+interés del plan original ($297.290,29) y aplica
- * las tasas mensuales aproximadas inferidas del plan original.
- * SIEMPRE se presenta como "Simulación estimada — no constituye saldo oficial de Rappi".
- */
-function simulateUpdatedSchedule(installments, currentPendingCapital, totalExtraCapital, firstDueDate) {
-  const unpaid = installments.filter((i) => i.status !== 'paid');
-  const originalRemainingInterest = unpaid.reduce((s, i) => s + i.interest, 0);
-  const originalRemainingInsurance = unpaid.reduce((s, i) => s + i.insurance, 0);
-  const originalRemainingTotal = unpaid.reduce((s, i) => s + i.remainingAmount, 0);
-
-  if (totalExtraCapital <= 0 || currentPendingCapital <= 0 || unpaid.length === 0) {
-    return {
-      hasExtraCapital: totalExtraCapital > 0,
-      isSimulated: false,
-      rows: unpaid.map((u) => ({
-        number: u.number,
-        dueDate: u.dueDate,
-        balance: u.balance,
-        capital: u.capital,
-        interest: u.interest,
-        insurance: u.insurance,
-        installment: u.installment
-      })),
-      estimatedEndDate: currentPendingCapital <= 0 ? 'Pagado' : installments[installments.length - 1].dueDate,
-      monthsSaved: currentPendingCapital <= 0 ? unpaid.length : 0,
-      estimatedInterestSaved: currentPendingCapital <= 0 ? Number(originalRemainingInterest.toFixed(2)) : 0,
-      estimatedTotalSaved: currentPendingCapital <= 0 ? Number((originalRemainingInterest + originalRemainingInsurance).toFixed(2)) : 0,
-      originalRemainingTotal: Number(originalRemainingTotal.toFixed(2)),
-      simulatedRemainingTotal: currentPendingCapital <= 0 ? 0 : Number(originalRemainingTotal.toFixed(2))
-    };
-  }
-
-  const rInt = LOAN_SIMULATION_PARAMS.estimatedMonthlyInterestRate;
-  const rIns = LOAN_SIMULATION_PARAMS.estimatedMonthlyInsuranceRate;
-  const fixedCI = LOAN_SIMULATION_PARAMS.fixedPrincipalPlusInterest;
-
-  const startNum = unpaid[0].number;
-  let bal = currentPendingCapital;
-  const simRows = [];
-  let simInterest = 0;
-  let simInsurance = 0;
-  let simTotal = 0;
-
-  for (let idx = 0; idx < unpaid.length && bal > 1; idx++) {
-    const instNum = startNum + idx;
-    const dueDate = getInstallmentDueDate(instNum, firstDueDate);
-    const interest = Number((bal * rInt).toFixed(2));
-    const insurance = Number((bal * rIns).toFixed(2));
-    let capital = Number((fixedCI - interest).toFixed(2));
-
-    if (capital <= 0) capital = Number((bal / (unpaid.length - idx)).toFixed(2));
-    if (capital >= bal || idx === unpaid.length - 1) {
-      capital = Number(bal.toFixed(2));
-    }
-
-    const totalQuota = Number((capital + interest + insurance).toFixed(2));
-    simRows.push({
-      number: instNum,
-      dueDate,
-      balance: Number(bal.toFixed(2)),
-      capital,
-      interest,
-      insurance,
-      installment: totalQuota
-    });
-
-    simInterest += interest;
-    simInsurance += insurance;
-    simTotal += totalQuota;
-    bal = Math.max(0, Number((bal - capital).toFixed(2)));
-  }
-
-  const monthsSaved = Math.max(0, unpaid.length - simRows.length);
-  const estimatedEndDate = simRows.length > 0 ? simRows[simRows.length - 1].dueDate : 'Pagado';
-
-  return {
-    hasExtraCapital: true,
-    isSimulated: true,
-    rows: simRows,
-    estimatedEndDate,
-    monthsSaved,
-    estimatedInterestSaved: Math.max(0, Number((originalRemainingInterest - simInterest).toFixed(2))),
-    estimatedTotalSaved: Math.max(
-      0,
-      Number(((originalRemainingInterest + originalRemainingInsurance) - (simInterest + simInsurance)).toFixed(2))
-    ),
-    originalRemainingTotal: Number(originalRemainingTotal.toFixed(2)),
-    simulatedRemainingTotal: Number(simTotal.toFixed(2))
   };
 }
 

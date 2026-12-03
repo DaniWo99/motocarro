@@ -52,6 +52,7 @@ import {
 } from './sync.js';
 
 import { computeFinancialOverview, buildUnifiedHistory } from './finance.js';
+import { calcPMT, LOAN_SIMULATION_PARAMS } from './loan-data.js';
 import { drawBarChart, drawComparisonChart } from './charts.js';
 
 const VIEW_TITLES = {
@@ -910,7 +911,7 @@ function renderLoanView() {
     <div class="kpi-card">
       <span class="kpi-label">Finalización estimada</span>
       <span class="kpi-value text-amber">${sim.hasExtraCapital ? (sim.estimatedEndDate === 'Pagado' ? 'Pagado' : formatDateHuman(sim.estimatedEndDate)) : formatDateHuman(loan.originalEndDate)}</span>
-      <span class="kpi-sub">${sim.monthsSaved > 0 ? `Ahorro est.: ${sim.monthsSaved} cuota(s)` : 'Calendario original'}</span>
+      <span class="kpi-sub">${sim.hasExtraCapital ? `Ahorro est.: ${formatCOP(sim.estimatedTotalSaved)}` : 'Calendario original (36 cuotas)'}</span>
     </div>
   `;
 
@@ -918,9 +919,9 @@ function renderLoanView() {
   if (sim.hasExtraCapital) {
     simBanner.innerHTML = `
       <span>
-        <strong>Simulación estimada por abonos a capital (${formatCOP(loan.totalExtraCapital)}):</strong>
-        Ahorro estimado de <strong>${sim.monthsSaved} cuota(s)</strong> y aprox. <strong>${formatCOP(sim.estimatedInterestSaved)}</strong> en intereses futuros.
-        <em>Esta proyección es una simulación estimada basada en el plan original y no constituye saldo oficial de Rappi.</em>
+        <strong>Recálculo activo por abonos a capital (${formatCOP(loan.totalExtraCapital)}) — Modo: reducir valor de cuotas (36 cuotas):</strong>
+        Tu próxima cuota bajó aprox. <strong>${formatCOP(sim.monthlySavingsNext)}</strong> y ahorras aprox. <strong>${formatCOP(sim.estimatedTotalSaved)}</strong> en intereses y seguro futuros.
+        <em>Cálculo basado en la tasa de RappiPréstamo; verifica siempre el extracto oficial de Rappi.</em>
       </span>
     `;
     simBanner.classList.remove('hidden');
@@ -968,7 +969,7 @@ function renderLoanView() {
               <tr>
                 <td><strong>${row.number}</strong></td>
                 <td>${formatDateHuman(row.dueDate)}</td>
-                <td class="num">${formatCOP(row.installment, true)}</td>
+                <td class="num">${formatCOP(row.installment, true)}${row.originalInstallment - row.installment > 1 ? `<div class="text-xs text-green">Antes ${formatCOP(row.originalInstallment)}</div>` : ''}</td>
                 <td class="num">${formatCOP(row.capital, true)}</td>
                 <td class="num">${formatCOP(row.interest, true)}</td>
                 <td class="num">${formatCOP(insFee, true)}</td>
@@ -1013,7 +1014,7 @@ function renderLoanView() {
       <div class="kpi-card">
         <span class="kpi-label">Ahorro total estimado</span>
         <span class="kpi-value text-green">${formatCOP(sim.estimatedTotalSaved)}</span>
-        <span class="kpi-sub">${sim.monthsSaved} cuota(s) menos (estimación)</span>
+        <span class="kpi-sub">Cuota baja aprox. ${formatCOP(sim.monthlySavingsNext)}/mes</span>
       </div>
     </div>
     <p class="text-xs text-amber mb-12">
@@ -1039,7 +1040,7 @@ function renderLoanView() {
                 <tr>
                   <td>#${orig.number}</td>
                   <td>${formatDateHuman(orig.dueDate)}</td>
-                  <td class="num">${formatCOP(orig.installment, true)}</td>
+                  <td class="num">${formatCOP(orig.originalInstallment, true)}</td>
                   <td class="num ${simRow ? '' : 'text-green'}">${simRow ? formatCOP(simRow.installment, true) : 'Ahorrada ($0)'}</td>
                   <td class="num">${simRow ? formatCOP(simRow.balance, true) : '$0'}</td>
                 </tr>
@@ -1146,7 +1147,7 @@ function openInstallmentPaymentModal(installmentNumber) {
         <div id="lp-excess-group" class="form-group hidden">
           <label for="lp-excess-app">¿Cómo se aplicó el excedente?</label>
           <select id="lp-excess-app">
-            <option value="extra_capital">Abono extraordinario a capital (reduce deuda)</option>
+            <option value="extra_capital">Abono a capital — Reducir valor de cuotas (mantener 36)</option>
             <option value="next_installment">Abono anticipado a la siguiente cuota</option>
             <option value="other_charges">Otros cargos / mora / ajuste (no reduce capital)</option>
           </select>
@@ -1173,8 +1174,18 @@ function openInstallmentPaymentModal(installmentNumber) {
 
     if (paid > needed + 1) {
       const excess = Number((paid - needed).toFixed(2));
+      const remPeriods = Math.max(1, 36 - selectedNum);
+      const nextRow = loan.installments.find((i) => i.number === selectedNum + 1);
+      const excessApp = $('lp-excess-app') ? $('lp-excess-app').value : 'extra_capital';
+      let extraPreview = '';
+      if (excessApp === 'extra_capital' && nextRow) {
+        const deltaCI = calcPMT(LOAN_SIMULATION_PARAMS.monthlyInterestRate, remPeriods, excess);
+        const deltaIns = excess * LOAN_SIMULATION_PARAMS.dailyInsuranceRate * (nextRow.days || 30);
+        const newNextEst = Math.max(0, nextRow.installment - deltaCI - deltaIns);
+        extraPreview = `<br/>Al reducir valor de cuotas: <strong>Cuota #${nextRow.number} bajaría de ${formatCOP(nextRow.installment)} a ≈ ${formatCOP(newNextEst)}</strong> (-${formatCOP(deltaCI + deltaIns)}/mes).`;
+      }
       box.className = 'banner banner-amber mb-12 text-xs';
-      box.innerHTML = `<span>Aplicado a cuota #${selectedNum}: <strong>${formatCOP(needed)}</strong> · Excedente detectado: <strong>${formatCOP(excess)}</strong>. Selecciona abajo cómo se aplicó.</span>`;
+      box.innerHTML = `<span>Aplicado a cuota #${selectedNum}: <strong>${formatCOP(needed)}</strong> · Excedente a capital: <strong>${formatCOP(excess)}</strong>.${extraPreview}</span>`;
       excessGroup.classList.remove('hidden');
     } else if (paid < needed - 1 && paid > 0) {
       const stillMissing = Number((needed - paid).toFixed(2));
@@ -1195,6 +1206,7 @@ function openInstallmentPaymentModal(installmentNumber) {
     updateBreakdown();
   });
   $('lp-amount').addEventListener('input', updateBreakdown);
+  $('lp-excess-app').addEventListener('change', updateBreakdown);
   updateBreakdown();
 
   $('modal-loan-pay-form').addEventListener('submit', async (e) => {
@@ -1255,9 +1267,10 @@ function openExtraCapitalModal() {
           <input type="date" id="ec-date" value="${todayStr}" required />
         </div>
         <div class="form-group">
-          <label for="ec-amount">Valor abonado a capital (COP)</label>
-          <input type="number" id="ec-amount" min="1" step="1" required placeholder="Ej. 500000" />
+          <label for="ec-amount">Valor neto abonado a capital (COP)</label>
+          <input type="number" id="ec-amount" min="1" step="1" required placeholder="Ej. 245829 o 500000" />
         </div>
+        <div id="ec-preview-box" class="banner mb-12 text-xs hidden"></div>
         <div class="form-group">
           <label for="ec-note">Observación (opcional)</label>
           <input type="text" id="ec-note" placeholder="Ej. Abono extra con excedentes de diciembre" />
@@ -1268,6 +1281,26 @@ function openExtraCapitalModal() {
       </form>
     `
   );
+
+  const updateEcPreview = () => {
+    const amt = Number($('ec-amount').value) || 0;
+    const box = $('ec-preview-box');
+    const loan = state.overview?.loan;
+    const next = loan?.nextInstallment;
+    if (amt <= 0 || !next) {
+      box.classList.add('hidden');
+      return;
+    }
+    const remN = 36 - next.number + 1;
+    const deltaCI = calcPMT(LOAN_SIMULATION_PARAMS.monthlyInterestRate, remN, Math.min(amt, loan.pendingCapital));
+    const deltaIns = Math.min(amt, loan.pendingCapital) * LOAN_SIMULATION_PARAMS.dailyInsuranceRate * 30;
+    const refRow = loan.installments.find((i) => i.number === Math.max(2, next.number)) || next;
+    const newEst = Math.max(0, refRow.installment - deltaCI - deltaIns);
+    box.className = 'banner banner-green mb-12 text-xs';
+    box.innerHTML = `<span>Cuota mensual estimada (36 cuotas): bajaría aprox. <strong>${formatCOP(deltaCI + deltaIns)}/mes</strong> (Cuota #${refRow.number}: <strong>≈ ${formatCOP(newEst)}</strong>).</span>`;
+    box.classList.remove('hidden');
+  };
+  $('ec-amount').addEventListener('input', updateEcPreview);
 
   $('modal-extra-cap-form').addEventListener('submit', async (e) => {
     e.preventDefault();
