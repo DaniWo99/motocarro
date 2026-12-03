@@ -27,6 +27,48 @@ import {
  * Calcula el estado completo del préstamo Rappi a partir del calendario oficial
  * y todos los pagos / abonos registrados por el usuario.
  */
+
+/**
+ * Calcula los intereses y seguro reales causados hasta una fecha de pago anticipado.
+ * Si paymentDate < dueDate, descuenta los días de interés y seguro que aún no han corrido.
+ */
+export function calcEarlyPaymentSavings(balance, daysInCycle, origInterest, origInsurance, dueDate, paymentDate) {
+  if (!paymentDate || !dueDate || paymentDate >= dueDate || balance <= 0) {
+    return {
+      isEarly: false,
+      daysEarly: 0,
+      elapsedDays: daysInCycle,
+      actualInterest: origInterest,
+      actualInsurance: origInsurance,
+      earlySavings: 0
+    };
+  }
+  const [dy, dm, dd] = dueDate.split('-').map(Number);
+  const [py, pm, pd] = paymentDate.split('-').map(Number);
+  const dueMs = Date.UTC(dy, dm - 1, dd);
+  const payMs = Date.UTC(py, pm - 1, pd);
+  const daysEarly = Math.max(0, Math.round((dueMs - payMs) / 86400000));
+  const elapsedDays = Math.max(0, daysInCycle - daysEarly);
+
+  const rD = LOAN_SIMULATION_PARAMS.dailyInterestRate;
+  const insD = LOAN_SIMULATION_PARAMS.dailyInsuranceRate;
+  const actualInterest = Number((balance * (Math.pow(1 + rD, elapsedDays) - 1)).toFixed(2));
+  const actualInsurance = Number((balance * (insD * elapsedDays)).toFixed(2));
+  const earlySavings = Math.max(
+    0,
+    Number(((origInterest - actualInterest) + (origInsurance - actualInsurance)).toFixed(2))
+  );
+
+  return {
+    isEarly: daysEarly > 0,
+    daysEarly,
+    elapsedDays,
+    actualInterest,
+    actualInsurance,
+    earlySavings
+  };
+}
+
 export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS, todayStr = null) {
   const activePayments = loanPayments.filter((p) => !p.deleted);
   const firstDueDate = settings.firstDueDate || '2026-12-21';
@@ -157,12 +199,44 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
     updatedTotalLoan += installment;
 
     const list = paymentsByInst.get(orig.number) || [];
-    const paidForThis = list.reduce((acc, p) => acc + Number(p.applied_to_installment || 0), 0);
-    const remaining = Math.max(0, Number((installment - paidForThis).toFixed(2)));
-    const ratio = installment > 0 ? Math.min(1, paidForThis / installment) : 1;
+    const directPays = list.filter((p) => !p._fromExcessOf);
+    const earliestPayDate = directPays.length > 0
+      ? directPays.map((p) => p.payment_date).filter(Boolean).sort()[0]
+      : null;
+
+    // Si el pago de esta cuota se hizo ANTES del vencimiento, calcular intereses/seguro reales corridos
+    const earlyInfo = earliestPayDate
+      ? calcEarlyPaymentSavings(balance, days, interest, insurance, dueDate, earliestPayDate)
+      : { isEarly: false, daysEarly: 0, elapsedDays: days, actualInterest: interest, actualInsurance: insurance, earlySavings: 0 };
+
+    const effectiveInterest = earlyInfo.isEarly ? earlyInfo.actualInterest : interest;
+    const effectiveInsurance = earlyInfo.isEarly ? earlyInfo.actualInsurance : insurance;
+    const effectiveInstallment = earlyInfo.isEarly
+      ? Number((capital + effectiveInterest + effectiveInsurance + fee).toFixed(2))
+      : installment;
+
+    const totalDirectPaid = directPays.reduce((acc, p) => acc + Number(p.amount_paid || 0), 0);
+    const excessFromPrev = list.filter((p) => p._fromExcessOf).reduce((acc, p) => acc + Number(p.applied_to_installment || 0), 0);
+    const paidRaw = totalDirectPaid + excessFromPrev;
+
+    const paidForThis = Math.min(effectiveInstallment, paidRaw);
+    const remaining = Math.max(0, Number((effectiveInstallment - paidForThis).toFixed(2)));
+    const ratio = effectiveInstallment > 0 ? Math.min(1, paidForThis / effectiveInstallment) : 1;
+
+    // Si pagó anticipado y el total pagado cubre la cuota efectiva, el ahorro de intereses/seguro va directo a capital
+    let earlyExtraCapital = 0;
+    if (earlyInfo.isEarly && paidRaw >= effectiveInstallment) {
+      const explicitExtraAlreadyCounted = extraAfterInst.get(orig.number) || 0;
+      const totalExcessOverEffective = Math.max(0, Number((paidRaw - effectiveInstallment).toFixed(2)));
+      earlyExtraCapital = Math.max(0, Number((totalExcessOverEffective - explicitExtraAlreadyCounted).toFixed(2)));
+      if (earlyExtraCapital > 0) {
+        totalExtraCapital += earlyExtraCapital;
+        addExtra(orig.number, earlyExtraCapital);
+      }
+    }
 
     amortizedCapitalFromInstallments += capital * ratio;
-    financialCostPaid += (interest + insurance + fee) * ratio;
+    financialCostPaid += (effectiveInterest + effectiveInsurance + fee) * ratio;
 
     let status = 'pending';
     if (remaining <= 1) {
@@ -245,10 +319,11 @@ export function computeLoanState(loanPayments = [], settings = DEFAULT_SETTINGS,
     ? Math.max(0, Number((nextInstallment.originalInstallment - nextInstallment.installment).toFixed(2)))
     : 0;
 
+  const finalHasExtra = totalExtraCapital > 0;
   const simulation = {
     mode: 'lower_payments',
-    hasExtraCapital,
-    isSimulated: hasExtraCapital,
+    hasExtraCapital: finalHasExtra,
+    isSimulated: finalHasExtra,
     rows: installments
       .filter((i) => i.status !== 'paid')
       .map((u) => ({
